@@ -25,7 +25,7 @@ from __future__ import annotations
 import ipaddress
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -46,6 +46,22 @@ class Conflict(DrillError):
 
 class BadRequest(DrillError):
     status_code = 400
+
+
+class BatchRejected(DrillError):
+    """A batch was refused as a whole; ``detail`` carries machine-readable info."""
+
+    status_code = 400
+
+    def __init__(self, message: str, *, errors: Optional[List[dict]] = None, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = {
+            "error": message,
+            "errors": errors or [],
+        }
+        if self.detail["errors"]:
+            self.detail["line"] = self.detail["errors"][0]["line"]
 
 
 # ---------------------------------------------------------------------------
@@ -87,10 +103,23 @@ class Route:
     prefix: Prefix
     next_hop: str
     session: int
+    # Monotonic sequence of the announcement that last made this route
+    # effective.  Equal-length/equal-priority routes are resolved in favour
+    # of the highest (i.e. the most recently effective) announcement.
     received_seq: int
     refreshed: bool = True
     announced_at: float = 0.0
     refreshed_at: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class ParsedAnnouncement:
+    """One validated entry of a batch announcement."""
+
+    line: int
+    prefix: Prefix
+    key: str
+    next_hop: str
 
 
 @dataclass
@@ -113,6 +142,9 @@ class Neighbour:
     stale_withdrawn_on_eor: int = 0
     stale_withdrawn_on_expiry: int = 0
     restarts: int = 0
+    batch_announces: int = 0
+    batch_announce_entries: int = 0
+    batch_announces_rejected: int = 0
 
 
 @dataclass
@@ -436,6 +468,184 @@ class Drill:
             self._event("announce", f"{action} {key} via {hop}", name)
             return route, True, action
 
+    # -- batch announcement ------------------------------------------------
+
+    BATCH_MAX_ENTRIES = 2000
+
+    def parse_batch_announcements(
+        self, entries: Sequence[Mapping[str, object]]
+    ) -> List[ParsedAnnouncement]:
+        """Validate every batch entry without touching route state.
+
+        All problems are collected and raised together as a
+        :class:`BatchRejected` whose ``errors`` carry the 1-based line number
+        of each bad entry, so every offending line can be reported.  Duplicate
+        prefixes are *not* an error: the later line simply overwrites the
+        earlier one when the batch is applied.
+        """
+        if not isinstance(entries, (list, tuple)):
+            raise BatchRejected(
+                "entries must be an array of entries",
+                errors=[{"line": 0, "error": "entries must be an array"}],
+            )
+        if not entries:
+            raise BatchRejected(
+                "batch must contain at least one entry",
+                errors=[{"line": 0, "error": "empty batch"}],
+            )
+        if len(entries) > self.BATCH_MAX_ENTRIES:
+            raise BatchRejected(
+                f"batch has {len(entries)} entries; at most {self.BATCH_MAX_ENTRIES} are allowed",
+                errors=[
+                    {
+                        "line": self.BATCH_MAX_ENTRIES + 1,
+                        "error": f"at most {self.BATCH_MAX_ENTRIES} entries are allowed",
+                    }
+                ],
+            )
+        parsed: List[ParsedAnnouncement] = []
+        errors: List[dict] = []
+        for line, entry in enumerate(entries, start=1):
+            if not isinstance(entry, Mapping):
+                errors.append({"line": line, "error": "entry must be an object with prefix and next_hop"})
+                continue
+            prefix_text = entry.get("prefix")
+            next_hop = entry.get("next_hop")
+            try:
+                pfx = Prefix.parse(prefix_text)  # type: ignore[arg-type]
+            except BadRequest as exc:
+                errors.append({"line": line, "error": str(exc)})
+                continue
+            if next_hop is None:
+                errors.append({"line": line, "error": "next_hop is required in a batch entry"})
+                continue
+            if not isinstance(next_hop, str):
+                errors.append({"line": line, "error": "next_hop must be an IPv4 address string"})
+                continue
+            else:
+                hop = next_hop.strip()
+                try:
+                    ipaddress.IPv4Address(hop)
+                except ValueError as exc:
+                    errors.append(
+                        {"line": line, "error": f"next_hop {next_hop!r} is not a valid IPv4 address: {exc}"}
+                    )
+                    continue
+            parsed.append(
+                ParsedAnnouncement(line=line, prefix=pfx, key=str(pfx.network()), next_hop=hop)
+            )
+        if errors:
+            raise BatchRejected(
+                f"batch rejected: {len(errors)} invalid entr{'y' if len(errors) == 1 else 'ies'}",
+                errors=errors,
+            )
+        return parsed
+
+    def announce_batch(
+        self,
+        name: str,
+        *,
+        session: Optional[int],
+        entries: Sequence[Mapping[str, object]],
+    ) -> Dict[str, object]:
+        """Apply one ordered batch of announcements to the primary neighbour.
+
+        The batch is atomic from the point of view of :meth:`select` and
+        :meth:`snapshot`: the model lock is held for the whole apply, so a
+        reader sees either none of the batch or all of it.  Validation runs
+        before the lock is taken, so invalid batches (rejected with 1-based
+        line numbers in ``errors``) and lookups are not serialized behind a
+        large batch's parse.
+
+        The batch is refused as a whole when the given ``session`` is not the
+        neighbour's current generation, or when the neighbour is no longer
+        inside the grace period that started with its restart.  A refused
+        batch changes nothing.
+
+        Duplicate prefixes are allowed and overwrite in list order.  Every
+        applied entry gets a fresh monotonic ``received_seq``; because
+        selection breaks same-prefix/same-priority ties by that sequence, the
+        last announcement to take effect wins.
+
+        Returns a summary with ``processed`` -- the number of entries applied.
+        """
+        # Validate outside the apply lock: no state is touched here, so a
+        # large batch's parse cannot stall lookups or single announces.
+        parsed = self.parse_batch_announcements(entries)
+        with self._lock:
+            nb = self._get(name)
+            if not nb.primary:
+                nb.batch_announces_rejected += 1
+                raise BatchRejected(
+                    "batch announcements only update the primary neighbour's routes",
+                    errors=[{"line": 0, "error": "neighbour is not primary"}],
+                    status_code=409,
+                )
+            # Re-read the generation and the clock under the lock: the batch
+            # is refused if either changed while it was being validated.
+            generation = nb.session if session is None else session
+            if generation != nb.session:
+                nb.batch_announces_rejected += 1
+                self._record_ignored(
+                    nb, f"batch of {len(parsed)} announces on old session v{generation}"
+                )
+                raise BatchRejected(
+                    f"batch rejected: session v{generation} is not the current session "
+                    f"v{nb.session}; no entries were applied",
+                    errors=[{"line": 0, "error": "stale session"}],
+                    status_code=409,
+                )
+            now = self.clock.now()
+            if not nb.restarting or nb.grace_deadline is None or now >= nb.grace_deadline:
+                nb.batch_announces_rejected += 1
+                raise BatchRejected(
+                    "batch rejected: the primary neighbour is no longer inside its grace "
+                    "period; no entries were applied",
+                    errors=[{"line": 0, "error": "grace period is not active"}],
+                    status_code=409,
+                )
+            applied = 0
+            seen: set = set()
+            for item in parsed:
+                hop = item.next_hop
+                previous = nb.routes.get(item.key)
+                nb.routes[item.key] = Route(
+                    prefix=item.prefix,
+                    next_hop=hop,
+                    session=generation,
+                    received_seq=self._next_received_seq(),
+                    refreshed=True,
+                    announced_at=now,
+                    refreshed_at=now,
+                )
+                applied += 1
+                seen.add(item.key)
+                if previous is not None and not previous.refreshed:
+                    action = "refreshed stale route"
+                elif previous is not None:
+                    action = "replaced route"
+                else:
+                    action = "added route on new session"
+                self._event(
+                    "announce",
+                    f"{action} {item.key} via {hop} (batch line {item.line})",
+                    name,
+                )
+            nb.batch_announces += 1
+            nb.batch_announce_entries += applied
+            self._event(
+                "batch-announce",
+                f"applied {applied} announcement(s) on session v{generation} in one batch",
+                name,
+            )
+            return {
+                "neighbour": name,
+                "session": generation,
+                "processed": applied,
+                "unique_prefixes": len(seen),
+                "action": "batch applied",
+            }
+
     def withdraw(
         self, name: str, *, prefix: str, session: Optional[int] = None
     ) -> Tuple[bool, bool]:
@@ -540,6 +750,9 @@ class Drill:
                             "old_session_messages_ignored": nb.old_session_messages_ignored,
                             "stale_withdrawn_on_eor": nb.stale_withdrawn_on_eor,
                             "stale_withdrawn_on_expiry": nb.stale_withdrawn_on_expiry,
+                            "batch_announces": nb.batch_announces,
+                            "batch_announce_entries": nb.batch_announce_entries,
+                            "batch_announces_rejected": nb.batch_announces_rejected,
                         },
                     }
                 )

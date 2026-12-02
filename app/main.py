@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .drill import (
+    BatchRejected,
     Drill,
     DrillError,
     ManualClock,
@@ -54,6 +57,42 @@ class AnnounceIn(BaseModel):
 class WithdrawIn(BaseModel):
     prefix: str = Field(..., description="IPv4 prefix to withdraw", examples=["10.10.0.0/16"])
     session: Optional[int] = Field(None, description="Session generation; defaults to the current one")
+
+
+class BatchEntryIn(BaseModel):
+    prefix: str = Field(..., description="IPv4 prefix to announce", examples=["10.10.4.0/24"])
+    next_hop: str = Field(..., description="Next-hop IPv4 for this entry", examples=["10.0.0.1"])
+
+
+class BatchAnnounceIn(BaseModel):
+    session: int = Field(
+        ...,
+        description="Session generation captured for this batch; the whole batch is refused if it is no longer current",
+        examples=[2],
+    )
+    entries: List[BatchEntryIn] = Field(
+        ...,
+        description=(
+            "Ordered announcements, 1–2000 entries. Line numbers are 1-based "
+            "positions in this array. Duplicate prefixes overwrite in order; "
+            "an invalid entry or a batch outside the grace period rejects the "
+            "whole batch."
+        ),
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "session": 2,
+                    "entries": [
+                        {"prefix": "10.10.4.0/24", "next_hop": "10.0.0.1"},
+                        {"prefix": "10.10.5.0/24", "next_hop": "10.0.0.1"},
+                    ],
+                }
+            ]
+        }
+    }
 
 
 class EndOfRibIn(BaseModel):
@@ -114,7 +153,8 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
             "BGP neighbour restarts gracefully.\n\n"
             "1. POST `/setup` (or `/neighbours`) to enter primary/secondary "
             "neighbours, their addresses and priorities.\n"
-            "2. POST `/neighbours/{name}/announce` to load prefixes.\n"
+            "2. POST `/neighbours/{name}/announce` (or `announce-batch` for up to 2000 "
+            "ordered prefixes in one atomic request) to load prefixes.\n"
             "3. POST `/neighbours/{name}/restart` with a grace period: the primary's "
             "routes are retained as stale and keep forwarding; the old session's "
             "messages are ignored, while new-session updates apply immediately.\n"
@@ -130,8 +170,45 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
     def app_state() -> DrillApp:
         return getattr(app.state, "drill_app", holder)
 
+    @app.exception_handler(RequestValidationError)
+    async def batch_validation_error(request, exc: RequestValidationError):
+        """Keep FastAPI's 422 shape but add 1-based ``line`` for batch entries.
+
+        Body paths such as ``("body", "entries", 3, "prefix")`` become
+        ``line=4`` (the array is 1-based from the caller's point of view).
+        """
+        errors = []
+        any_line = False
+        for err in exc.errors():
+            loc = list(err.get("loc", ()))
+            item = dict(err)
+            item["loc"] = list(loc)
+            if len(loc) >= 3 and loc[0] == "body" and loc[1] == "entries" and isinstance(loc[2], int):
+                item["line"] = loc[2] + 1
+                any_line = True
+            errors.append(item)
+        if any_line:
+            detail = {
+                "error": "batch rejected: request body does not match the schema",
+                "errors": [
+                    {
+                        "line": e.get("line", 0),
+                        "error": e.get("msg", "invalid entry"),
+                        "loc": e["loc"],
+                    }
+                    for e in errors
+                ],
+                "line": next(e["line"] for e in errors if "line" in e),
+            }
+            return JSONResponse(status_code=422, content={"detail": detail})
+        return await request_validation_exception_handler(request, exc)
+
     def fail(exc: DrillError) -> HTTPException:
-        return HTTPException(status_code=exc.status_code, detail=str(exc))
+        detail = getattr(exc, "detail", None)
+        return HTTPException(
+            status_code=exc.status_code,
+            detail=detail if detail is not None else str(exc),
+        )
 
     def neighbour_summary(nb) -> dict:
         st = app_state()
@@ -310,6 +387,28 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
             "applied": applied,
             "action": action,
             "current_session": st.drill.neighbours[name].session,
+        }
+
+    @app.post(
+        "/neighbours/{name}/announce-batch",
+        tags=["routes"],
+        summary="Announce up to 2000 prefixes in one atomic batch",
+        response_description="Batch summary; on rejection the detail carries line-numbered errors",
+    )
+    def announce_batch(name: str, payload: BatchAnnounceIn) -> dict:
+        st = app_state()
+        try:
+            result = st.drill.announce_batch(
+                name,
+                session=payload.session,
+                entries=[entry.model_dump() for entry in payload.entries],
+            )
+        except DrillError as exc:
+            raise fail(exc) from exc
+        return {
+            **result,
+            "current_session": st.drill.neighbours[name].session,
+            "restarting": st.drill.neighbours[name].restarting,
         }
 
     @app.post("/neighbours/{name}/withdraw", tags=["routes"], summary="Withdraw a prefix")

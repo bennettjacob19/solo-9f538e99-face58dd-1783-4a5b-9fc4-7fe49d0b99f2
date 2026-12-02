@@ -185,6 +185,46 @@ def main():
     check("stats: ignored old-session messages", primary["stats"]["old_session_messages_ignored"] == 3,
           f"ignored={primary['stats']['old_session_messages_ignored']} eor_drops={primary['stats']['stale_withdrawn_on_eor']} expiry_drops={primary['stats']['stale_withdrawn_on_expiry']}")
 
+    # --- Batch re-announcement in a grace period ---
+    announce("primary", "10.10.0.0/16", "127.0.0.1")
+    announce("primary", "10.10.4.0/24", "127.0.0.1")
+    code, r = call("POST", "/neighbours/primary/restart", params="grace_seconds=30")
+    session = r["neighbour"]["session"]
+    batch = [
+        {"prefix": p, "next_hop": "127.0.0.1"}
+        for p in ("10.10.0.0/16", "10.10.4.0/24", "10.40.0.0/16", "10.41.0.0/16")
+    ]
+    code, body = call("POST", "/neighbours/primary/announce-batch", {"session": session, "entries": batch})
+    check("batch re-announce applies whole batch", code == 200 and body["processed"] == 4,
+          f"processed={body.get('processed')} action={body.get('action')}")
+    p = probe("10.41.1.1")
+    check("batch-only prefix forwards immediately",
+          p["sent"] and p["selected_neighbour"] == "primary" and not p["used_stale_route"],
+          f"sent={p['sent']} selected={p['selected_neighbour']} stale={p['used_stale_route']}")
+    # Lookups and single announces still work after a batch.
+    lk = call("GET", "/lookup", params="destination=10.41.1.1")[1]
+    check("lookup works after batch", lk["matched"]["prefix"] == "10.41.0.0/16", lk["matched"]["prefix"])
+    announce("primary", "10.42.0.0/16", "127.0.0.1")
+
+    code, body = call("POST", "/neighbours/primary/announce-batch", {
+        "session": session,
+        "entries": batch[:1] + [{"prefix": "10.43.0.0/16", "next_hop": "not-an-ip"}] + batch[1:],
+    })
+    check("invalid batch entry rejected with line number",
+          code == 400 and [e["line"] for e in body["detail"]["errors"]] == [2],
+          f"HTTP {code} detail={body.get('detail')}")
+    p = probe("10.43.1.1")
+    check("rejected batch changed nothing", p["sent"] is False, f"sent={p['sent']}")
+
+    code, _ = call("POST", "/clock/advance", {"seconds": 31})  # grace ends
+    post_grace = batch + [{"prefix": "10.44.0.0/16", "next_hop": "127.0.0.1"}]
+    code, body = call("POST", "/neighbours/primary/announce-batch", {"session": session, "entries": post_grace})
+    check("batch rejected after grace ends",
+          code == 409 and "grace" in body["detail"]["error"],
+          f"HTTP {code} detail={body.get('detail')}")
+    p = probe("10.44.1.1")
+    check("batch after grace changed nothing", p["sent"] is False, f"sent={p['sent']}")
+
     code, _ = call("GET", "/docs")
     check("/docs available", code == 200, f"HTTP {code}")
 

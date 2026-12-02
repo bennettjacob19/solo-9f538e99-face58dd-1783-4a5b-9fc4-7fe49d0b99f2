@@ -42,6 +42,8 @@ python3 -m venv .venv
    主邻居原有路由全部变成暂留（stale），继续参与选路；会话代次 +1。
 4. 期间：
    - `POST /neighbours/{name}/announce` 在当前会话上重宣：立即生效（暂留路由变刷新）。
+   - `POST /neighbours/{name}/announce-batch`：在当前宽限期内一次重宣最多 2000 条，
+     见下文“批量通告”。
    - 带旧会话代次（`session` 字段）的 announce / withdraw / end-of-rib：**被忽略**
      （响应 `applied=false`，计数 +1），不影响任何表项。
    - `POST /neighbours/{name}/withdraw` 在当前会话撤回。
@@ -56,10 +58,46 @@ python3 -m venv .venv
 其余观测接口：`GET /state`（邻居/路由/stats/事件流）、`GET /events`、
 `GET /receipts`（UDP 端点实收记录）、`GET /health`、`POST /reset`。
 
+## 批量通告（宽限期重宣上千条路由）
+
+`POST /neighbours/{name}/announce-batch`，body：
+
+```json
+{
+  "session": 2,
+  "entries": [
+    {"prefix": "10.10.4.0/24", "next_hop": "127.0.0.1"},
+    {"prefix": "10.10.5.0/24", "next_hop": "127.0.0.1"}
+  ]
+}
+```
+
+- `session` 必填：调用方本轮抓到的会话代次；`entries` 1–2000 条，每条必须有
+  `prefix` 和 `next_hop`，顺序即生效顺序。行号是数组里的 1 起位置（第 1 条是第 1 行）。
+- 整批原子生效：内部持有模型锁完成全部写入，`/state`、`/lookup`、`/probe`
+  只会看到“整批之前”或“整批之后”，看不到半批。校验在锁外完成，因此上千条的
+  校验期间单条 announce、查路、探测照常完成。
+- 只作用于主邻居的路由表；重复前缀不报错，按清单顺序后条覆盖前条；
+  响应里的 `processed` 是实际处理的条目数（重复前缀也各算一条）。
+- 同前缀、同邻居优先级时仍按“最后生效的通告”胜出：每条生效的通告都拿到更大的
+  单调序号，选路平手时序号大者胜（与单条 announce 的规则一致）。
+- 任一条目非法（前缀/下一跳格式、缺字段、超过 2000 条等）→ **整批退回**，
+  返回 400，`detail.errors` 逐条给出 `line` 与原因，`detail.line` 是第一条错误行；
+  路由表不变。`/state` 里对应邻居的 `stats.batch_announces_rejected` 递增。
+- 应用时若 `session` 已不是当前会话代次，或该邻居已不在本轮宽限期
+  （End-of-RIB、宽限到期、时钟推进过点都会结束宽限期）→ **整批退回**，返回 409，
+  同样逐条列出错误并保证路由表不变。校验与生效之间发生的这两种变化也会在锁内
+  复查，所以不会出现“校验时还在宽限期、写入时已过期”的半批。
+- 非主邻居 409；返回体同时带 `current_session`、`restarting` 便于调用方决定是否重抓。
+
+>`/docs` 里两个接口都在 `routes` 分组下：`/neighbours/{name}/announce`（单条）与
+>`/neighbours/{name}/announce-batch`（批量），示例请求已内嵌在 schema 里。
+
+
 ## 交付前实测
 
 ```bash
-.venv/bin/python -m pytest -q          # 29 passed
+.venv/bin/python -m pytest -q          # 49 passed
 .venv/bin/python scripts/rehearse.py   # 对运行中的服务跑完整演练，全部 PASS
 ```
 
@@ -67,7 +105,8 @@ python3 -m venv .venv
 重启后暂留路由继续转发、新会话重宣立即生效、旧会话消息被忽略、活动会话撤回
 后按最长前缀回退、无路由时报“未发送”、宽限期到 / End-of-RIB 的一次性清理、
 刷新过的路由在 End-of-RIB 后仍然保留、清理期间备用邻居更新照常生效，
-以及 UDP 实收端点归属。
+以及 UDP 实收端点归属。另有批量通告重宣、非法行号退回、宽限结束后整批退回、
+以及“校验期间查路/单条通告照常完成”的并发检查。
 
 ## 已知限制 / 待补项
 
@@ -83,3 +122,6 @@ python3 -m venv .venv
   path-attribute；优先级由邻居配置决定，不来自路由属性。
 - **并发**：模型内部有锁，但同一请求内的“选路→发包”不是原子的，极端并发下
   选路与发包瞬间的拓扑变化可能不一致（演练场景可接受）。
+- **批量通告的边界**：一批最多 2000 条；只改主邻居；不做跨批事务（两个批次之间
+  的 `/state` 可能看到第一批之后、第二批之前的状态）。批次校验是整批内存里完成
+  的，2000 条的请求体本身仍是一次 HTTP 往返，演练环境里实测约几十毫秒。

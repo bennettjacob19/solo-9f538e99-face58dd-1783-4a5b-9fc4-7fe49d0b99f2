@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.drill import BadRequest, Conflict, Drill, ManualClock, Prefix  # noqa: E402
+from app.drill import BadRequest, BatchRejected, Conflict, Drill, ManualClock, Prefix  # noqa: E402
 
 
 def make_drill(grace_primary=30.0, grace_secondary=10.0):
@@ -204,3 +204,226 @@ def test_clock_rejects_negative_advance():
     d = make_drill()
     with pytest.raises(BadRequest):
         d.advance_clock(-1)
+
+
+# ---------------------------------------------------------------------------
+# Batch announcements
+# ---------------------------------------------------------------------------
+
+
+def setup_batch(d, grace=30.0):
+    """Load a few prefixes, restart the primary, and return its session."""
+    load(d)
+    d.restart("primary", grace_seconds=grace)
+    return d.neighbours["primary"].session
+
+
+def test_batch_reannounce_is_applied_at_once_and_processed_counted():
+    d = make_drill()
+    session = setup_batch(d)
+    entries = [
+        {"prefix": "10.10.0.0/16", "next_hop": "10.0.0.1"},
+        {"prefix": "10.10.4.0/24", "next_hop": "10.0.0.1"},
+        {"prefix": "10.50.0.0/16", "next_hop": "10.0.0.1"},
+    ]
+    result = d.announce_batch("primary", session=session, entries=entries)
+    assert result["processed"] == 3
+    assert result["unique_prefixes"] == 3
+    assert result["session"] == session
+    nb = d.neighbours["primary"]
+    assert all(r.refreshed for r in nb.routes.values())
+    assert d.select("10.10.4.5").stale is False
+    assert d.select("10.50.1.1").neighbour == "primary"
+    assert nb.batch_announces == 1 and nb.batch_announce_entries == 3
+
+
+def test_batch_duplicate_prefix_overwrites_in_list_order():
+    d = make_drill()
+    session = setup_batch(d)
+    entries = [
+        {"prefix": "10.60.0.0/16", "next_hop": "10.0.0.1"},
+        {"prefix": "10.60.0.0/16", "next_hop": "10.0.0.9"},
+        {"prefix": "10.60.0.0/16", "next_hop": "10.0.0.7"},
+    ]
+    result = d.announce_batch("primary", session=session, entries=entries)
+    assert result["processed"] == 3  # entries processed, not distinct prefixes
+    assert d.neighbours["primary"].routes["10.60.0.0/16"].next_hop == "10.0.0.7"
+
+
+def test_batch_invalid_entry_reports_line_and_applies_nothing():
+    d = make_drill()
+    session = setup_batch(d)
+    before = sorted(d.neighbours["primary"].routes)
+    entries = [
+        {"prefix": "10.70.0.0/16", "next_hop": "10.0.0.1"},
+        {"prefix": "10.70.1.0/24", "next_hop": "not-an-ip"},   # line 2
+        {"prefix": "10.70.0.0/40", "next_hop": "10.0.0.1"},   # line 3
+        {"prefix": "10.70.2.0/24", "next_hop": "10.0.0.1"},
+    ]
+    with pytest.raises(BatchRejected) as info:
+        d.announce_batch("primary", session=session, entries=entries)
+    lines = [e["line"] for e in info.value.detail["errors"]]
+    assert lines == [2, 3]
+    assert info.value.detail["line"] == 2
+    assert sorted(d.neighbours["primary"].routes) == before
+    assert d.select("10.70.1.5") is None
+
+
+def test_batch_rejected_when_session_is_stale():
+    d = make_drill()
+    stale_session = 1  # after the restart below, the current generation is 2
+    load(d)
+    d.restart("primary")
+    entries = [{"prefix": "10.80.0.0/16", "next_hop": "10.0.0.1"}]
+    before = sorted(d.neighbours["primary"].routes)
+    with pytest.raises(BatchRejected) as info:
+        d.announce_batch("primary", session=stale_session, entries=entries)
+    assert info.value.status_code == 409
+    assert sorted(d.neighbours["primary"].routes) == before
+    assert d.neighbours["primary"].batch_announces_rejected == 1
+
+
+def test_batch_rejected_after_grace_expiry():
+    d = make_drill(grace_primary=10.0)
+    session = setup_batch(d, grace=10.0)
+    d.advance_clock(11)  # grace ends
+    entries = [{"prefix": "10.81.0.0/16", "next_hop": "10.0.0.1"}]
+    with pytest.raises(BatchRejected) as info:
+        d.announce_batch("primary", session=session, entries=entries)
+    assert info.value.status_code == 409
+    assert d.neighbours["primary"].routes == {}
+
+
+def test_batch_rejected_if_grace_ends_between_validation_and_apply(monkeypatch):
+    """The race the lock+recheck exists for: validation passes, grace ends."""
+    d = make_drill(grace_primary=10.0)
+    session = setup_batch(d, grace=10.0)
+    real_parse = d.parse_batch_announcements
+    state = {"raced": False}
+
+    def parse_then_expire(entries):
+        parsed = real_parse(entries)
+        if not state["raced"]:
+            state["raced"] = True
+            with d._lock:
+                # Another request ends the grace while this batch validates.
+                d._expire_stale(d.neighbours["primary"], reason="expiry")
+                nb = d.neighbours["primary"]
+                nb.restarting = False
+                nb.grace_deadline = None
+        return parsed
+
+    monkeypatch.setattr(d, "parse_batch_announcements", parse_then_expire)
+    entries = [{"prefix": "10.82.0.0/16", "next_hop": "10.0.0.1"}]
+    with pytest.raises(BatchRejected) as info:
+        d.announce_batch("primary", session=session, entries=entries)
+    assert info.value.status_code == 409
+    assert d.neighbours["primary"].routes == {}
+
+
+def test_batch_only_primary_and_at_most_2000():
+    d = make_drill()
+    with pytest.raises(BatchRejected):
+        d.announce_batch("backup", session=1, entries=[{"prefix": "10.1.0.0/16", "next_hop": "10.0.0.2"}])
+    d.restart("primary")
+    too_many = [{"prefix": f"10.{i}.0.0/16", "next_hop": "10.0.0.1"} for i in range(2001)]
+    with pytest.raises(BatchRejected):
+        d.announce_batch("primary", session=d.neighbours["primary"].session, entries=too_many)
+    assert d.neighbours["primary"].routes == {}
+
+
+def test_batch_2000_entries_applied():
+    d = make_drill()
+    session = setup_batch(d)
+    entries = [{"prefix": f"10.{i // 250}.{i % 250}.0/24", "next_hop": "10.0.0.1"} for i in range(2000)]
+    result = d.announce_batch("primary", session=session, entries=entries)
+    assert result["processed"] == 2000
+    assert len(d.neighbours["primary"].routes) == 2002
+
+
+def test_same_prefix_same_priority_last_announcement_wins():
+    d = Drill(ManualClock())
+    d.upsert_neighbour(name="a", address="10.0.0.1", priority=50, primary=True)
+    d.upsert_neighbour(name="b", address="10.0.0.2", priority=50)
+    d.announce("a", prefix="10.90.0.0/16", next_hop="10.0.0.1")
+    d.announce("b", prefix="10.90.0.0/16", next_hop="10.0.0.2")
+    assert d.select("10.90.1.1").neighbour == "b"  # later in time wins
+    d.announce("a", prefix="10.90.0.0/16", next_hop="10.0.0.1")
+    assert d.select("10.90.1.1").neighbour == "a"  # effective last wins
+    # Same via a batch: batch entries take effect after the earlier announce.
+    d.restart("a")
+    d.announce_batch("a", session=d.neighbours["a"].session,
+                     entries=[{"prefix": "10.90.0.0/16", "next_hop": "10.0.0.1"}])
+    assert d.select("10.90.1.1").neighbour == "a"
+
+
+def test_validation_does_not_block_lookups_or_single_announce(monkeypatch):
+    """Batch parsing happens outside the model lock."""
+    import threading
+    import time
+
+    d = make_drill()
+    session = setup_batch(d, grace=60.0)
+    real_parse = d.parse_batch_announcements
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_parse(entries):
+        started.set()
+        release.wait(2.0)
+        return real_parse(entries)
+
+    monkeypatch.setattr(d, "parse_batch_announcements", slow_parse)
+    entries = [{"prefix": f"10.{i % 200 + 20}.0.0/16", "next_hop": "10.0.0.1"} for i in range(100)]
+    batch_thread = threading.Thread(
+        target=lambda: d.announce_batch("primary", session=session, entries=entries)
+    )
+    batch_thread.start()
+    assert started.wait(1.0)
+    lookup_started = time.monotonic()
+    sel = d.select("10.10.4.5")            # lookup completes while parsing
+    d.announce("primary", prefix="10.95.0.0/16", next_hop="10.0.0.1")
+    assert time.monotonic() - lookup_started < 1.0
+    assert sel is not None
+    release.set()
+    batch_thread.join(2.0)
+    assert not batch_thread.is_alive()
+    assert "10.95.0.0/16" in d.neighbours["primary"].routes
+
+
+def test_state_sees_batch_before_or_after_never_partial(monkeypatch):
+    """A concurrent snapshot/select observes either no batch or the whole batch."""
+    import threading
+
+    d = make_drill()
+    session = setup_batch(d)
+    n = 300
+    entries = [{"prefix": f"10.{i // 250 + 20}.{i % 250}.0/24", "next_hop": "10.0.0.1"} for i in range(n)]
+    real_seq = d._next_received_seq
+    calls = {"n": 0}
+
+    def seq_with_pause():
+        calls["n"] += 1
+        if calls["n"] == n // 2:
+            import time
+            time.sleep(0.05)  # widen the window mid-apply
+        return real_seq()
+
+    monkeypatch.setattr(d, "_next_received_seq", seq_with_pause)
+    results = []
+    stop = threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            snap = d.snapshot()
+            primary = next(x for x in snap["neighbours"] if x["name"] == "primary")
+            results.append(len(primary["routes"]))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    d.announce_batch("primary", session=session, entries=entries)
+    stop.set()
+    thread.join(2.0)
+    # "primary" starts with 2 retained routes; the batch adds n distinct
+    # prefixes.  Every snapshot must show exactly one of those two states.
+    assert all(count in (2, 2 + n) for count in results), sorted(set(results))
